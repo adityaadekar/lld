@@ -1,12 +1,6 @@
 package vaultpassword;
 
-import java.io.ByteArrayOutputStream;
-import java.io.PrintStream;
-import vaultpassword.auth.AuthenticationException;
-import vaultpassword.auth.Credentials;
-import vaultpassword.model.SecretEntries;
-import vaultpassword.model.SecretEntry;
-import vaultpassword.model.VaultSession;
+import vaultpassword.model.Secret;
 import vaultpassword.service.VaultService;
 
 public final class VaultPasswordManagerTest {
@@ -14,90 +8,44 @@ public final class VaultPasswordManagerTest {
     }
 
     public static void main(String[] args) {
-        ownerCanStoreAndRetrieveSecret();
-        secretRotationIncrementsVersion();
-        viewerCanReadButCannotWrite();
-        invalidPasswordIsRejected();
+        storeAndRetrieveSecret();
+        lockedVaultBlocksAccess();
+        wrongPasswordFailsUnlock();
         System.out.println("All vault password manager tests passed.");
     }
 
-    private static void ownerCanStoreAndRetrieveSecret() {
+    private static void storeAndRetrieveSecret() {
         VaultService vault = VaultService.createDefault();
-        VaultSession session = vault.unlock(new Credentials("alice", "vault-master-password".toCharArray()));
+        vault.unlock("master123");
+        vault.addSecret("aws", "AWS Key", "AKIA-DEMO");
 
-        vault.storeSecret(session, SecretEntries.password("test-github", "GitHub", "secret-token"));
-
-        SecretEntry retrieved = vault.retrieveSecret(session, "test-github");
-        if (!"secret-token".equals(retrieved.plaintext())) {
+        Secret secret = vault.getSecret("aws");
+        if (!"AKIA-DEMO".equals(secret.value())) {
             throw new AssertionError("Expected decrypted secret to match stored value");
         }
     }
 
-    private static void secretRotationIncrementsVersion() {
+    private static void lockedVaultBlocksAccess() {
         VaultService vault = VaultService.createDefault();
-        VaultSession session = vault.unlock(new Credentials("alice", "vault-master-password".toCharArray()));
-
-        vault.storeSecret(session, SecretEntries.password("test-db", "Database", "password-v1"));
-        SecretEntry rotated = vault.rotateSecret(session, "test-db", "password-v2");
-
-        if (rotated.metadata().version() != 2) {
-            throw new AssertionError("Expected rotated secret version to be 2");
-        }
-
-        SecretEntry retrieved = vault.retrieveSecret(session, "test-db");
-        if (!"password-v2".equals(retrieved.plaintext())) {
-            throw new AssertionError("Expected rotated secret value to be password-v2");
-        }
-    }
-
-    private static void viewerCanReadButCannotWrite() {
-        VaultService vault = VaultService.createDefault();
-        VaultSession ownerSession = vault.unlock(new Credentials("alice", "vault-master-password".toCharArray()));
-        vault.storeSecret(ownerSession, SecretEntries.apiKey("test-aws", "AWS", "key-123"));
-
-        VaultSession viewerSession = vault.unlock(new Credentials("bob", "vault-master-password".toCharArray()));
-        SecretEntry retrieved = vault.retrieveSecret(viewerSession, "test-aws");
-        if (!"key-123".equals(retrieved.plaintext())) {
-            throw new AssertionError("Viewer should be able to read secrets");
-        }
-
         try {
-            vault.storeSecret(viewerSession, SecretEntries.secureNote("test-note", "Note", "blocked"));
-            throw new AssertionError("Viewer should not be able to store secrets");
-        } catch (AuthenticationException exception) {
-            if (!exception.getMessage().contains("Write access denied")) {
-                throw new AssertionError("Expected write access denial, got: " + exception.getMessage());
+            vault.addSecret("x", "X", "value");
+            throw new AssertionError("Expected locked vault to reject addSecret");
+        } catch (IllegalStateException exception) {
+            if (!exception.getMessage().contains("Vault is locked")) {
+                throw new AssertionError("Unexpected error: " + exception.getMessage());
             }
         }
     }
 
-    private static void invalidPasswordIsRejected() {
+    private static void wrongPasswordFailsUnlock() {
         VaultService vault = VaultService.createDefault();
-        String output = captureOutput(() -> {
-            try {
-                vault.unlock(new Credentials("alice", "wrong-password".toCharArray()));
-                throw new AssertionError("Expected invalid password to be rejected");
-            } catch (AuthenticationException exception) {
-                if (!exception.getMessage().contains("Invalid master password")) {
-                    throw new AssertionError("Unexpected authentication error: " + exception.getMessage());
-                }
-            }
-        });
-
-        if (!output.contains("ACCESS_DENIED")) {
-            throw new AssertionError("Expected audit log for access denial");
-        }
-    }
-
-    private static String captureOutput(Runnable runnable) {
-        PrintStream originalOut = System.out;
-        ByteArrayOutputStream output = new ByteArrayOutputStream();
         try {
-            System.setOut(new PrintStream(output));
-            runnable.run();
-            return output.toString();
-        } finally {
-            System.setOut(originalOut);
+            vault.unlock("wrong-password");
+            throw new AssertionError("Expected wrong password to fail unlock");
+        } catch (IllegalStateException exception) {
+            if (!exception.getMessage().contains("Invalid master password")) {
+                throw new AssertionError("Unexpected error: " + exception.getMessage());
+            }
         }
     }
 }

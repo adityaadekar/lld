@@ -1,201 +1,144 @@
-# Vault Password Manager LLD
+# Vault Password Manager LLD (Interview Version)
 
-This folder contains a low-level design for a password vault service inspired by
-products like HashiCorp Vault and consumer password managers. Secrets are encrypted
-at rest, unlocked with a master password, and every sensitive operation emits an
-audit event.
+A simple password vault you can **design in ~30 minutes** and **discuss in a 1-hour interview**.
 
-## Goals
+## Problem Statement
 
-- Store, retrieve, rotate, and delete encrypted secrets behind a small client API.
-- Unlock the vault with master-password authentication and role-based access.
-- Use the Strategy pattern for encryption and key derivation so algorithms can be swapped.
-- Use the Repository pattern so storage can move from in-memory to database or cloud.
-- Use the Command pattern so vault operations stay isolated and composable.
-- Use the Observer pattern for audit logging on unlock, read, write, rotate, and deny events.
-- Use the Decorator pattern to enforce read/write policies without changing storage code.
-- Use the Builder pattern for constructing `SecretEntry` instances safely.
+Design a vault where a user can:
+
+1. Unlock with a master password
+2. Store a secret (password / API key)
+3. Retrieve a secret later
+
+Secrets must be **encrypted at rest**.
+
+## What to Code in 20–30 Minutes
+
+Focus on these 3 classes/interfaces first:
+
+| Order | Class | Time | Why |
+|-------|-------|------|-----|
+| 1 | `SecretRepository` + `InMemorySecretRepository` | 5 min | Persistence abstraction |
+| 2 | `EncryptionStrategy` + `XorEncryptionStrategy` | 5 min | Swappable encryption |
+| 3 | `VaultService` + `VaultServiceImpl` | 15 min | Orchestrates unlock/store/get |
+
+Everything else (`Secret`, `StoredSecret`, `Demo`) is small supporting code.
 
 ## Client API
-
-Application/client code should stay small. It gets a configured `VaultService`,
-unlocks the vault, and performs secret operations:
 
 ```java
 VaultService vault = VaultService.createDefault();
 
-VaultSession session = vault.unlock(
-    new Credentials("alice", "vault-master-password".toCharArray())
-);
+vault.unlock("master123");
+vault.addSecret("github", "GitHub", "ghp_demo_token");
 
-vault.storeSecret(
-    session,
-    SecretEntries.password("sec-github", "GitHub", "ghp_demo_token_123")
-);
-
-SecretEntry secret = vault.retrieveSecret(session, "sec-github");
+Secret secret = vault.getSecret("github");
+System.out.println(secret.value());
 ```
 
-The service hides authentication wiring, encryption, repository selection, access
-control decoration, command execution, and audit publishing. `DefaultVaultService`
-is package-internal wiring behind the public `VaultService` interface.
+## Class Diagram (Keep It This Small)
 
-## Design Patterns Used
+```text
+VaultService
+    └── uses → SecretRepository (interface)
+    └── uses → EncryptionStrategy (interface)
 
-### Strategy
+InMemorySecretRepository implements SecretRepository
+XorEncryptionStrategy implements EncryptionStrategy
+```
 
-Behavior that varies by algorithm is extracted behind interfaces:
+## Design Patterns (Only 2–3 — Easy to Explain)
 
-- `EncryptionStrategy` with `AesGcmEncryptionStrategy`
-- `KeyDerivationStrategy` with `Pbkdf2KeyDerivationStrategy`
+### 1. Strategy — Encryption
 
-New algorithms can be added without modifying vault commands or the service facade.
+`EncryptionStrategy` lets you swap algorithms without changing `VaultService`.
 
-### Repository
+- Demo: `XorEncryptionStrategy` (simple, fast to write on a whiteboard)
+- Production follow-up: `AesEncryptionStrategy`
 
-`SecretRepository` abstracts secret persistence. `InMemorySecretRepository`
-stores encrypted payloads in memory for the demo. A future `JdbcSecretRepository`
-or `S3SecretRepository` can be plugged in without changing business logic.
+**Interview line:** *"Encryption can change, so I extracted it behind an interface."*
 
-### Command
+### 2. Repository — Storage
 
-Each vault operation is a command object:
+`SecretRepository` hides where secrets live.
 
-- `StoreSecretCommand`
-- `RetrieveSecretCommand`
-- `RotateSecretCommand`
+- Demo: `InMemorySecretRepository`
+- Production follow-up: `DatabaseSecretRepository`
 
-`VaultService` delegates to commands so operation steps stay cohesive and testable.
+**Interview line:** *"Today it's a HashMap; tomorrow it's Postgres — service code stays the same."*
 
-### Observer
+### 3. Facade — VaultService
 
-`AuditPublisher` notifies registered `AuditListener` instances when sensitive
-events occur. `ConsoleAuditListener` prints audit records for the demo.
+`VaultService` is the single entry point. Client code never touches encryption or storage directly.
 
-Tracked events include vault unlock, secret store/retrieve/rotate/delete, and
-access denial.
+**Interview line:** *"The client just unlocks and reads/writes secrets."*
 
-### Decorator
+## SOLID (Quick Talking Points)
 
-`AccessControlledSecretRepository` wraps any `SecretRepository` and enforces
-`AccessPolicy` rules before reads or writes reach the underlying store.
+| Principle | How this design shows it |
+|-----------|--------------------------|
+| **S** — Single Responsibility | Repository stores, Strategy encrypts, Service orchestrates |
+| **O** — Open/Closed | Add new encryption/storage by implementing interfaces |
+| **L** — Liskov Substitution | Any `SecretRepository` impl works in `VaultService` |
+| **I** — Interface Segregation | Small interfaces: save/find and encrypt/decrypt only |
+| **D** — Dependency Inversion | `VaultService` depends on interfaces, not concrete classes |
 
-### Builder
+## Main Flow
 
-`SecretEntry.Builder` and the `SecretEntries` factory keep secret construction
-readable and avoid telescoping constructors.
+```text
+unlock(masterPassword)
+  → validate password
+  → set encryption key in memory
 
-## SOLID Principles
+addSecret(id, name, value)
+  → encrypt(value)
+  → repository.save(StoredSecret)
 
-### Single Responsibility
+getSecret(id)
+  → repository.findById(id)
+  → decrypt(encryptedValue)
+  → return Secret
+```
 
-Each class has one reason to change:
-
-- `MasterPasswordAuthenticator` handles authentication only.
-- `AesGcmEncryptionStrategy` handles encryption only.
-- `InMemorySecretRepository` handles persistence only.
-- `ConsoleAuditListener` handles audit output only.
-
-### Open/Closed
-
-The design is open for extension and closed for modification:
-
-- Add a new encryption strategy by implementing `EncryptionStrategy`.
-- Add a new storage backend by implementing `SecretRepository`.
-- Add a new audit sink by registering another `AuditListener`.
-
-### Liskov Substitution
-
-Any implementation of `SecretRepository`, `EncryptionStrategy`, or
-`Authenticator` can replace the default demo implementations without breaking
-callers.
-
-### Interface Segregation
-
-Behavioral contracts stay small and focused:
-
-- `SecretRepository` exposes save/find/delete only.
-- `EncryptionStrategy` exposes encrypt/decrypt only.
-- `AuditListener` exposes a single event callback.
-
-Clients depend only on the methods they use.
-
-### Dependency Inversion
-
-High-level modules depend on abstractions, not concrete classes:
-
-- `DefaultVaultService` depends on `Authenticator`, `SecretRepository`,
-  `EncryptionStrategy`, and `AuditPublisher`.
-- Commands depend on repository and crypto interfaces rather than concrete types.
-
-## Class Structure
+## File Structure
 
 ```text
 vault-password-manager
 └── src/main/java/vaultpassword
     ├── Demo.java
-    ├── auth
-    │   ├── Authenticator.java
-    │   ├── AuthenticationException.java
-    │   ├── Credentials.java
-    │   └── MasterPasswordAuthenticator.java
-    ├── command
-    │   ├── RetrieveSecretCommand.java
-    │   ├── RotateSecretCommand.java
-    │   ├── StoreSecretCommand.java
-    │   └── VaultCommand.java
     ├── crypto
-    │   ├── AesGcmEncryptionStrategy.java
     │   ├── EncryptionStrategy.java
-    │   ├── KeyDerivationStrategy.java
-    │   └── Pbkdf2KeyDerivationStrategy.java
-    ├── decorator
-    │   └── AccessControlledSecretRepository.java
+    │   └── XorEncryptionStrategy.java
     ├── model
-    │   ├── AccessPolicy.java
-    │   ├── EncryptedSecret.java
-    │   ├── SecretEntries.java
-    │   ├── SecretEntry.java
-    │   ├── SecretMetadata.java
-    │   └── VaultSession.java
-    ├── observer
-    │   ├── AuditEvent.java
-    │   ├── AuditEventType.java
-    │   ├── AuditListener.java
-    │   ├── AuditPublisher.java
-    │   └── ConsoleAuditListener.java
+    │   ├── Secret.java
+    │   └── StoredSecret.java
     ├── repository
     │   ├── InMemorySecretRepository.java
     │   └── SecretRepository.java
     └── service
-        ├── DefaultVaultService.java
-        └── VaultService.java
+        ├── VaultService.java
+        └── VaultServiceImpl.java
 ```
 
-## Main Flow
+## Common Interview Follow-ups
 
-1. Client code obtains a configured `VaultService`.
-2. Client code unlocks the vault with `Credentials`.
-3. The authenticator derives an encryption key and returns a `VaultSession`.
-4. Client code stores or retrieves secrets through the service API.
-5. The service wraps the repository with access-control decoration.
-6. A command encrypts or decrypts the secret and persists the result.
-7. Audit listeners record the operation.
+**Q: How do you handle a wrong master password?**  
+A: `unlock()` throws if password doesn't match. Vault stays locked.
 
-## Access Policies
+**Q: What if someone reads memory / database directly?**  
+A: They only see encrypted values. Without the master password, decryption fails.
 
-| Policy | Read | Write |
-|--------|------|-------|
-| OWNER  | Yes  | Yes   |
-| EDITOR | Yes  | Yes   |
-| VIEWER | Yes  | No    |
+**Q: How would you add audit logs?**  
+A: Observer pattern — publish events from `VaultService` on store/get. (Extension, not required in 30 min.)
 
-The demo ships with:
+**Q: How would you add role-based access?**  
+A: Decorator around `SecretRepository` that checks permissions before read/write.
 
-- `alice` as `OWNER`
-- `bob` as `VIEWER`
+**Q: How would you rotate a secret?**  
+A: Add `updateSecret(id, newValue)` — load, re-encrypt, save with same id.
 
-Both users share the demo master password `vault-master-password`.
+**Q: Why XOR in the demo and not AES?**  
+A: XOR is enough to show the Strategy pattern in an interview. Mention AES-GCM for production.
 
 ## Running the Demo
 
@@ -206,7 +149,7 @@ javac -d /tmp/vault-password-manager-classes $(rg --files vault-password-manager
 java -cp /tmp/vault-password-manager-classes vaultpassword.Demo
 ```
 
-Run the lightweight test harness:
+Run tests:
 
 ```bash
 javac -d /tmp/vault-password-manager-classes $(rg --files vault-password-manager/src/main/java vault-password-manager/src/test/java -g '*.java')

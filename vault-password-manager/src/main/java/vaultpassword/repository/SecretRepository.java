@@ -1,12 +1,10 @@
 package vaultpassword.repository;
 
 import java.util.Optional;
-import vaultpassword.model.EncryptedSecret;
+import vaultpassword.model.StoredSecret;
 
 public interface SecretRepository {
-    void save(EncryptedSecret secret);
+    void save(StoredSecret secret);
 
-    Optional<EncryptedSecret> findById(String secretId);
-
-    boolean deleteById(String secretId);
+    Optional<StoredSecret> findById(String id);
 }

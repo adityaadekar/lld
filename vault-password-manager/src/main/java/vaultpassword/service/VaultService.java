@@ -1,21 +1,22 @@
 package vaultpassword.service;
 
-import vaultpassword.auth.Credentials;
-import vaultpassword.model.SecretEntry;
-import vaultpassword.model.VaultSession;
+import vaultpassword.crypto.EncryptionStrategy;
+import vaultpassword.crypto.XorEncryptionStrategy;
+import vaultpassword.model.Secret;
+import vaultpassword.repository.InMemorySecretRepository;
+import vaultpassword.repository.SecretRepository;
 
 public interface VaultService {
     static VaultService createDefault() {
-        return DefaultVaultService.createDefault();
+        return new VaultServiceImpl(
+                "master123",
+                new InMemorySecretRepository(),
+                new XorEncryptionStrategy());
     }
 
-    VaultSession unlock(Credentials credentials);
+    void unlock(String masterPassword);
 
-    SecretEntry storeSecret(VaultSession session, SecretEntry secretEntry);
+    void addSecret(String id, String name, String value);
 
-    SecretEntry retrieveSecret(VaultSession session, String secretId);
-
-    SecretEntry rotateSecret(VaultSession session, String secretId, String newPlaintext);
-
-    boolean deleteSecret(VaultSession session, String secretId);
+    Secret getSecret(String id);
 }
