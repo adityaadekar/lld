@@ -1,5 +1,6 @@
 package vaultpassword.repository;
 
+import java.util.Collection;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
@@ -16,5 +17,10 @@ public final class InMemorySecretRepository implements SecretRepository {
     @Override
     public Optional<StoredSecret> findById(String id) {
         return Optional.ofNullable(secrets.get(id));
+    }
+
+    @Override
+    public Collection<StoredSecret> findAll() {
+        return secrets.values();
     }
 }

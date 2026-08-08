@@ -11,6 +11,7 @@ public final class VaultPasswordManagerTest {
         storeAndRetrieveSecret();
         lockedVaultBlocksAccess();
         wrongPasswordFailsUnlock();
+        masterPasswordRotationReencryptsSecrets();
         System.out.println("All vault password manager tests passed.");
     }
 
@@ -46,6 +47,36 @@ public final class VaultPasswordManagerTest {
             if (!exception.getMessage().contains("Invalid master password")) {
                 throw new AssertionError("Unexpected error: " + exception.getMessage());
             }
+        }
+    }
+
+    private static void masterPasswordRotationReencryptsSecrets() {
+        VaultService vault = VaultService.createDefault();
+        vault.unlock("master123");
+        vault.addSecret("aws", "AWS Key", "AKIA-DEMO");
+        vault.addSecret("db", "Database", "db-password");
+
+        vault.rotateMasterPassword("master123", "master456");
+
+        Secret aws = vault.getSecret("aws");
+        Secret db = vault.getSecret("db");
+        if (!"AKIA-DEMO".equals(aws.value()) || !"db-password".equals(db.value())) {
+            throw new AssertionError("Expected secrets to remain readable after key rotation");
+        }
+
+        try {
+            vault.unlock("master123");
+            throw new AssertionError("Expected old master password to stop working after rotation");
+        } catch (IllegalStateException exception) {
+            if (!exception.getMessage().contains("Invalid master password")) {
+                throw new AssertionError("Unexpected error: " + exception.getMessage());
+            }
+        }
+
+        vault.unlock("master456");
+        Secret awsWithNewPassword = vault.getSecret("aws");
+        if (!"AKIA-DEMO".equals(awsWithNewPassword.value())) {
+            throw new AssertionError("Expected secrets to work with the new master password");
         }
     }
 }

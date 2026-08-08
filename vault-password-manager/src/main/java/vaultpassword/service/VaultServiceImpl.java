@@ -7,7 +7,7 @@ import vaultpassword.model.StoredSecret;
 import vaultpassword.repository.SecretRepository;
 
 final class VaultServiceImpl implements VaultService {
-    private final String expectedMasterPassword;
+    private String currentMasterPassword;
     private final SecretRepository repository;
     private final EncryptionStrategy encryptionStrategy;
     private String encryptionKey;
@@ -16,17 +16,37 @@ final class VaultServiceImpl implements VaultService {
             String expectedMasterPassword,
             SecretRepository repository,
             EncryptionStrategy encryptionStrategy) {
-        this.expectedMasterPassword = Objects.requireNonNull(expectedMasterPassword, "expectedMasterPassword cannot be null");
+        this.currentMasterPassword = Objects.requireNonNull(expectedMasterPassword, "expectedMasterPassword cannot be null");
         this.repository = Objects.requireNonNull(repository, "repository cannot be null");
         this.encryptionStrategy = Objects.requireNonNull(encryptionStrategy, "encryptionStrategy cannot be null");
     }
 
     @Override
     public void unlock(String masterPassword) {
-        if (!expectedMasterPassword.equals(masterPassword)) {
-            throw new IllegalStateException("Invalid master password");
-        }
+        requireValidMasterPassword(masterPassword);
         this.encryptionKey = masterPassword;
+    }
+
+    @Override
+    public void rotateMasterPassword(String oldPassword, String newPassword) {
+        Objects.requireNonNull(oldPassword, "oldPassword cannot be null");
+        Objects.requireNonNull(newPassword, "newPassword cannot be null");
+        requireValidMasterPassword(oldPassword);
+
+        if (oldPassword.equals(newPassword)) {
+            throw new IllegalArgumentException("New master password must differ from the old password");
+        }
+
+        for (StoredSecret storedSecret : repository.findAll()) {
+            String plaintext = encryptionStrategy.decrypt(oldPassword, storedSecret.encryptedValue());
+            String reencryptedValue = encryptionStrategy.encrypt(newPassword, plaintext);
+            repository.save(new StoredSecret(storedSecret.id(), storedSecret.name(), reencryptedValue));
+        }
+
+        currentMasterPassword = newPassword;
+        if (encryptionKey != null) {
+            encryptionKey = newPassword;
+        }
     }
 
     @Override
@@ -43,6 +63,12 @@ final class VaultServiceImpl implements VaultService {
                 .orElseThrow(() -> new IllegalArgumentException("Secret not found: " + id));
         String value = encryptionStrategy.decrypt(encryptionKey, storedSecret.encryptedValue());
         return new Secret(storedSecret.id(), storedSecret.name(), value);
+    }
+
+    private void requireValidMasterPassword(String masterPassword) {
+        if (!currentMasterPassword.equals(masterPassword)) {
+            throw new IllegalStateException("Invalid master password");
+        }
     }
 
     private void requireUnlocked() {

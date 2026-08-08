@@ -16,6 +16,8 @@ public interface VaultService {
 
     void unlock(String masterPassword);
 
+    void rotateMasterPassword(String oldPassword, String newPassword);
+
     void addSecret(String id, String name, String value);
 
     Secret getSecret(String id);

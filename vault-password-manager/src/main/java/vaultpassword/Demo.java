@@ -15,9 +15,14 @@ public final class Demo {
         vault.addSecret("db", "Production DB", "db-password-42");
 
         Secret github = vault.getSecret("github");
-        Secret database = vault.getSecret("db");
+        System.out.println("Before rotation: " + github.name() + " = " + github.value());
 
-        System.out.println("Retrieved " + github.name() + ": " + github.value());
-        System.out.println("Retrieved " + database.name() + ": " + database.value());
+        vault.rotateMasterPassword("master123", "master456");
+        System.out.println("Master password rotated. Customer secrets stay the same.");
+
+        Secret githubAfterRotation = vault.getSecret("github");
+        Secret databaseAfterRotation = vault.getSecret("db");
+        System.out.println("After rotation: " + githubAfterRotation.name() + " = " + githubAfterRotation.value());
+        System.out.println("After rotation: " + databaseAfterRotation.name() + " = " + databaseAfterRotation.value());
     }
 }
