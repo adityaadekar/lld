@@ -1,6 +1,8 @@
 package vaultpassword;
 
 import java.util.List;
+import vaultpassword.crypto.AesGcmEncryptionStrategy;
+import vaultpassword.crypto.XorEncryptionStrategy;
 import vaultpassword.model.AutofillSuggestion;
 import vaultpassword.model.Credential;
 import vaultpassword.model.VaultSession;
@@ -15,6 +17,7 @@ public final class VaultPasswordManagerTest {
         authAndEncryptionAreSeparate();
         autofillMatchesByDomain();
         masterPasswordRotationReencryptsPasswordsOnly();
+        encryptionStrategyMigrationPreservesPasswords();
         System.out.println("All vault password manager tests passed.");
     }
 
@@ -84,6 +87,35 @@ public final class VaultPasswordManagerTest {
             if (!exception.getMessage().contains("Invalid master password")) {
                 throw new AssertionError("Unexpected error: " + exception.getMessage());
             }
+        }
+    }
+
+    private static void encryptionStrategyMigrationPreservesPasswords() {
+        VaultService vault = VaultService.createDefault();
+        VaultSession session = vault.unlock("alice", "master123");
+
+        vault.saveCredential(session, new Credential(
+                "netflix",
+                "Netflix",
+                "netflix.com",
+                "https://www.netflix.com/login",
+                "alice@example.com",
+                "netflix-pass"));
+
+        if (!XorEncryptionStrategy.VERSION.equals(vault.systemEncryptionStrategy())) {
+            throw new AssertionError("Expected default system strategy to be xor-v1");
+        }
+
+        vault.selectSystemEncryptionStrategy(AesGcmEncryptionStrategy.VERSION);
+        int migratedCount = vault.migrateAllCredentialsToDefaultStrategy(session);
+
+        if (migratedCount != 1) {
+            throw new AssertionError("Expected one credential to migrate to aes-gcm-v1");
+        }
+
+        Credential credential = vault.getCredential(session, "netflix");
+        if (!"netflix-pass".equals(credential.password())) {
+            throw new AssertionError("Expected site password to remain unchanged after algorithm migration");
         }
     }
 }

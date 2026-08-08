@@ -4,8 +4,10 @@ import java.util.List;
 import vaultpassword.auth.AuthService;
 import vaultpassword.auth.DefaultAuthService;
 import vaultpassword.auth.InMemoryUserAuthRepository;
-import vaultpassword.crypto.EncryptionStrategy;
+import vaultpassword.crypto.AesGcmEncryptionStrategy;
+import vaultpassword.crypto.EncryptionStrategyRegistry;
 import vaultpassword.crypto.Pbkdf2VaultKeyDeriver;
+import vaultpassword.crypto.VaultEncryptionPolicy;
 import vaultpassword.crypto.VaultKeyDeriver;
 import vaultpassword.crypto.XorEncryptionStrategy;
 import vaultpassword.model.AutofillSuggestion;
@@ -18,11 +20,20 @@ public interface VaultService {
     static VaultService createDefault() {
         InMemoryUserAuthRepository authRepository = new InMemoryUserAuthRepository();
         AuthService authService = new DefaultAuthService(authRepository);
+        CredentialRepository credentialRepository = new InMemoryCredentialRepository();
+        VaultKeyDeriver vaultKeyDeriver = new Pbkdf2VaultKeyDeriver();
+        EncryptionStrategyRegistry strategyRegistry = new EncryptionStrategyRegistry(List.of(
+                new XorEncryptionStrategy(),
+                new AesGcmEncryptionStrategy()));
+        VaultEncryptionPolicy encryptionPolicy = new VaultEncryptionPolicy(
+                strategyRegistry,
+                XorEncryptionStrategy.VERSION);
+
         VaultService vaultService = new VaultServiceImpl(
                 authService,
-                new InMemoryCredentialRepository(),
-                new Pbkdf2VaultKeyDeriver(),
-                new XorEncryptionStrategy());
+                credentialRepository,
+                vaultKeyDeriver,
+                encryptionPolicy);
 
         authService.register("alice", "master123");
         return vaultService;
@@ -37,4 +48,10 @@ public interface VaultService {
     Credential getCredential(VaultSession session, String id);
 
     void rotateMasterPassword(String username, String oldPassword, String newPassword);
+
+    void selectSystemEncryptionStrategy(String version);
+
+    String systemEncryptionStrategy();
+
+    int migrateAllCredentialsToDefaultStrategy(VaultSession session);
 }

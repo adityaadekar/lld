@@ -46,7 +46,8 @@ credentials
 ├── domain              (plain)   github.com                       ← autofill lookup key
 ├── site_url            (plain)   https://github.com/login
 ├── login_username      (plain)   alice@example.com                ← fill username field
-└── encrypted_password  (cipher)  XOR/AES(vaultKey, "site-pass")   ← only secret field encrypted
+├── encryption_version  (plain)   xor-v1 | aes-gcm-v1              ← which algorithm encrypted this row
+└── encrypted_password  (cipher)  strategy(vaultKey, "site-pass")  ← only secret field encrypted
 ```
 
 Why some fields are plain: Google Password Manager and similar products index by **registrable
@@ -125,10 +126,11 @@ saveCredential(
 )
    │
    ▼
-encryptedPassword = encrypt(vaultKey, "github-password-123")
+encryptedPassword = strategyFor(systemDefault).encrypt(vaultKey, "github-password-123")
+encryption_version = systemDefault   ← e.g. xor-v1 today, aes-gcm-v1 after upgrade
    │
    ▼
-DB row: domain + username plain, password field encrypted
+DB row: domain + username plain, password field encrypted + version tag
 ```
 
 **Customer sees:** "Password saved."  
@@ -151,7 +153,9 @@ suggestForUrl(session, "https://github.com/login")
 repository.findByDomain("github.com")     ← fast index lookup, no full-table decrypt
    │
    ▼
-for each match: decrypt(encrypted_password, vaultKey)
+for each match:
+  strategy = registry.get(credential.encryption_version)
+  decrypt(encrypted_password, vaultKey) using that strategy
    │
    ▼
 return AutofillSuggestion(title, loginUsername, password)
@@ -183,9 +187,10 @@ rotateMasterPassword("alice", oldPassword, newPassword)
    ├─ newVaultKey = PBKDF2(newPassword, vaultSalt)
    │
    ├─ for each credential:
-   │     sitePass = decrypt(encrypted_password, oldVaultKey)
-   │     encrypted_password = encrypt(sitePass, newVaultKey)
-   │     (domain, username, title unchanged)
+   │     strategy = registry.get(credential.encryption_version)
+   │     sitePass = strategy.decrypt(encrypted_password, oldVaultKey)
+   │     encrypted_password = strategy.encrypt(sitePass, newVaultKey)
+   │     (encryption_version unchanged, domain/username/title unchanged)
    │
    └─ update passwordHash for new master password
    │
@@ -196,6 +201,63 @@ Next login uses master456 only
 
 **Customer sees:** same saved logins, new master password.  
 **System does:** re-encrypt only `encrypted_password` columns; autofill metadata untouched.
+
+---
+
+### Journey 7 — System upgrades encryption algorithm (no customer action)
+
+Triggered by a **deploy / admin job**, not by the customer. Example: move from `xor-v1` to `aes-gcm-v1`.
+
+```text
+Ops / system on new release
+   │
+   ▼
+selectSystemEncryptionStrategy("aes-gcm-v1")
+   │   └── VaultEncryptionPolicy picks new default for NEW saves
+   │
+   ▼
+migrateAllCredentialsToDefaultStrategy(unlockedSession)
+   │
+   ├─ for each credential where encryption_version != "aes-gcm-v1":
+   │     oldStrategy = registry.get(credential.encryption_version)
+   │     newStrategy = registry.get("aes-gcm-v1")
+   │     sitePass = oldStrategy.decrypt(vaultKey, encrypted_password)
+   │     encrypted_password = newStrategy.encrypt(vaultKey, sitePass)
+   │     encryption_version = "aes-gcm-v1"
+   │
+   ▼
+Customer opens vault → same GitHub / Netflix passwords
+Autofill still works → plaintext site passwords never changed
+Only ciphertext + version tag changed in DB
+```
+
+**Before migration**
+
+```text
+cred-github | encryption_version: xor-v1     | encrypted_password: XOR(vaultKey, "github-pass")
+cred-netflix| encryption_version: xor-v1     | encrypted_password: XOR(vaultKey, "netflix-pass")
+System default for new saves: xor-v1
+```
+
+**After migration**
+
+```text
+cred-github | encryption_version: aes-gcm-v1 | encrypted_password: AES(vaultKey, "github-pass")
+cred-netflix| encryption_version: aes-gcm-v1 | encrypted_password: AES(vaultKey, "netflix-pass")
+System default for new saves: aes-gcm-v1
+Site passwords still: github-pass, netflix-pass   ← customer unchanged
+```
+
+**Who decides the algorithm?**
+
+| Actor | Role |
+|-------|------|
+| **Customer** | Never picks cipher — only master username/password |
+| **System (`VaultEncryptionPolicy`)** | Holds current default strategy for new credentials |
+| **`EncryptionStrategyRegistry`** | Maps version string → implementation (`xor-v1`, `aes-gcm-v1`) |
+| **Each DB row (`encryption_version`)** | Records which strategy encrypted that row |
+
+**At read time:** load row → read `encryption_version` → registry picks correct strategy → decrypt.
 
 ---
 
@@ -233,6 +295,10 @@ List<AutofillSuggestion> suggestions =
 
 // Journey 5: rotate master password
 vault.rotateMasterPassword("alice", "master123", "master456");
+
+// Journey 7: system upgrades encryption algorithm (internal — not a user setting)
+vault.selectSystemEncryptionStrategy("aes-gcm-v1");
+vault.migrateAllCredentialsToDefaultStrategy(session);
 ```
 
 ---
@@ -241,10 +307,11 @@ vault.rotateMasterPassword("alice", "master123", "master456");
 
 ```text
 VaultService (Facade)
-    ├── AuthService          → username/password verification only
-    ├── VaultKeyDeriver      → PBKDF2 → vaultEncryptionKey
-    ├── EncryptionStrategy   → encrypt/decrypt site passwords
-    └── CredentialRepository → store + findByDomain (autofill index)
+    ├── AuthService                 → username/password verification only
+    ├── VaultKeyDeriver             → PBKDF2 → vaultEncryptionKey
+    ├── VaultEncryptionPolicy       → system picks default strategy
+    ├── EncryptionStrategyRegistry  → version → EncryptionStrategy impl
+    └── CredentialRepository        → store + findByDomain (autofill index)
 
 DomainMatcher              → extractDomain(), matches URLs to saved domain
 AutofillSuggestion         → what the extension shows in the dropdown
@@ -287,8 +354,11 @@ vault-password-manager
     │   ├── UserAuthRecord.java
     │   └── UserAuthRepository.java
     ├── crypto
+    │   ├── AesGcmEncryptionStrategy.java
     │   ├── EncryptionStrategy.java
+    │   ├── EncryptionStrategyRegistry.java
     │   ├── Pbkdf2VaultKeyDeriver.java
+    │   ├── VaultEncryptionPolicy.java
     │   ├── VaultKeyDeriver.java
     │   └── XorEncryptionStrategy.java
     ├── model
@@ -321,6 +391,12 @@ A: Attacker gets encrypted site passwords + password hash. Without the master pa
 
 **Q: How is this like Google Password Manager?**  
 A: Unlock once → key in memory → save logins with site metadata → suggest by URL/domain → fill forms. Same journey; Google adds sync, hardware security modules, and breach alerts.
+
+**Q: How do you know which encryption strategy encrypted a credential?**  
+A: Each row stores `encryption_version`. On read, `EncryptionStrategyRegistry` picks the matching implementation. The system sets the default for new saves via `VaultEncryptionPolicy`.
+
+**Q: How do you upgrade from XOR to AES without breaking saved passwords?**  
+A: See Journey 7 — while vault is unlocked, decrypt with old strategy, re-encrypt with new strategy, update `encryption_version`. Site password plaintext never changes.
 
 ---
 

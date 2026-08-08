@@ -6,6 +6,7 @@ import java.util.Objects;
 import vaultpassword.auth.AuthService;
 import vaultpassword.auth.UserAuthRecord;
 import vaultpassword.crypto.EncryptionStrategy;
+import vaultpassword.crypto.VaultEncryptionPolicy;
 import vaultpassword.crypto.VaultKeyDeriver;
 import vaultpassword.model.AutofillSuggestion;
 import vaultpassword.model.Credential;
@@ -18,17 +19,17 @@ final class VaultServiceImpl implements VaultService {
     private final AuthService authService;
     private final CredentialRepository repository;
     private final VaultKeyDeriver vaultKeyDeriver;
-    private final EncryptionStrategy encryptionStrategy;
+    private final VaultEncryptionPolicy encryptionPolicy;
 
     VaultServiceImpl(
             AuthService authService,
             CredentialRepository repository,
             VaultKeyDeriver vaultKeyDeriver,
-            EncryptionStrategy encryptionStrategy) {
+            VaultEncryptionPolicy encryptionPolicy) {
         this.authService = Objects.requireNonNull(authService, "authService cannot be null");
         this.repository = Objects.requireNonNull(repository, "repository cannot be null");
         this.vaultKeyDeriver = Objects.requireNonNull(vaultKeyDeriver, "vaultKeyDeriver cannot be null");
-        this.encryptionStrategy = Objects.requireNonNull(encryptionStrategy, "encryptionStrategy cannot be null");
+        this.encryptionPolicy = Objects.requireNonNull(encryptionPolicy, "encryptionPolicy cannot be null");
     }
 
     @Override
@@ -41,14 +42,10 @@ final class VaultServiceImpl implements VaultService {
     @Override
     public void saveCredential(VaultSession session, Credential credential) {
         requireUnlocked(session);
-        String encryptedPassword = encryptionStrategy.encrypt(session.vaultEncryptionKey(), credential.password());
-        repository.save(new StoredCredential(
-                credential.id(),
-                credential.title(),
-                credential.domain(),
-                credential.siteUrl(),
-                credential.loginUsername(),
-                encryptedPassword));
+        repository.save(encryptCredential(
+                credential,
+                session.vaultEncryptionKey(),
+                encryptionPolicy.defaultVersion()));
     }
 
     @Override
@@ -58,9 +55,7 @@ final class VaultServiceImpl implements VaultService {
         List<AutofillSuggestion> suggestions = new ArrayList<>();
 
         for (StoredCredential storedCredential : repository.findByDomain(domain)) {
-            String password = encryptionStrategy.decrypt(
-                    session.vaultEncryptionKey(),
-                    storedCredential.encryptedPassword());
+            String password = decryptPassword(storedCredential, session.vaultEncryptionKey());
             suggestions.add(new AutofillSuggestion(
                     storedCredential.id(),
                     storedCredential.title(),
@@ -75,16 +70,7 @@ final class VaultServiceImpl implements VaultService {
         requireUnlocked(session);
         StoredCredential storedCredential = repository.findById(id)
                 .orElseThrow(() -> new IllegalArgumentException("Credential not found: " + id));
-        String password = encryptionStrategy.decrypt(
-                session.vaultEncryptionKey(),
-                storedCredential.encryptedPassword());
-        return new Credential(
-                storedCredential.id(),
-                storedCredential.title(),
-                storedCredential.domain(),
-                storedCredential.siteUrl(),
-                storedCredential.loginUsername(),
-                password);
+        return toCredential(storedCredential, session.vaultEncryptionKey());
     }
 
     @Override
@@ -101,18 +87,78 @@ final class VaultServiceImpl implements VaultService {
         String newVaultKey = vaultKeyDeriver.deriveKey(newPassword, authRecord.vaultSalt());
 
         for (StoredCredential storedCredential : repository.findAll()) {
-            String plaintextPassword = encryptionStrategy.decrypt(oldVaultKey, storedCredential.encryptedPassword());
-            String reencryptedPassword = encryptionStrategy.encrypt(newVaultKey, plaintextPassword);
-            repository.save(new StoredCredential(
-                    storedCredential.id(),
-                    storedCredential.title(),
-                    storedCredential.domain(),
-                    storedCredential.siteUrl(),
-                    storedCredential.loginUsername(),
-                    reencryptedPassword));
+            String plaintextPassword = decryptPassword(storedCredential, oldVaultKey);
+            repository.save(encryptCredential(
+                    toCredentialWithPlaintext(storedCredential, plaintextPassword),
+                    newVaultKey,
+                    storedCredential.encryptionVersion()));
         }
 
         authService.updatePasswordHash(username, newPassword);
+    }
+
+    @Override
+    public void selectSystemEncryptionStrategy(String version) {
+        encryptionPolicy.selectDefaultStrategy(version);
+    }
+
+    @Override
+    public String systemEncryptionStrategy() {
+        return encryptionPolicy.defaultVersion();
+    }
+
+    @Override
+    public int migrateAllCredentialsToDefaultStrategy(VaultSession session) {
+        requireUnlocked(session);
+        int migratedCount = 0;
+        String targetVersion = encryptionPolicy.defaultVersion();
+
+        for (StoredCredential storedCredential : repository.findAll()) {
+            if (storedCredential.encryptionVersion().equals(targetVersion)) {
+                continue;
+            }
+
+            String plaintextPassword = decryptPassword(storedCredential, session.vaultEncryptionKey());
+            repository.save(encryptCredential(
+                    toCredentialWithPlaintext(storedCredential, plaintextPassword),
+                    session.vaultEncryptionKey(),
+                    targetVersion));
+            migratedCount++;
+        }
+        return migratedCount;
+    }
+
+    private StoredCredential encryptCredential(Credential credential, String vaultKey, String encryptionVersion) {
+        EncryptionStrategy strategy = encryptionPolicy.strategyFor(encryptionVersion);
+        String encryptedPassword = strategy.encrypt(vaultKey, credential.password());
+        return new StoredCredential(
+                credential.id(),
+                credential.title(),
+                credential.domain(),
+                credential.siteUrl(),
+                credential.loginUsername(),
+                encryptedPassword,
+                encryptionVersion);
+    }
+
+    private String decryptPassword(StoredCredential storedCredential, String vaultKey) {
+        return encryptionPolicy
+                .strategyFor(storedCredential.encryptionVersion())
+                .decrypt(vaultKey, storedCredential.encryptedPassword());
+    }
+
+    private Credential toCredential(StoredCredential storedCredential, String vaultKey) {
+        return toCredentialWithPlaintext(storedCredential, decryptPassword(storedCredential, vaultKey));
+    }
+
+    private Credential toCredentialWithPlaintext(StoredCredential storedCredential, String plaintextPassword) {
+        return new Credential(
+                storedCredential.id(),
+                storedCredential.title(),
+                storedCredential.domain(),
+                storedCredential.siteUrl(),
+                storedCredential.loginUsername(),
+                plaintextPassword);
     }
 
     private void requireUnlocked(VaultSession session) {

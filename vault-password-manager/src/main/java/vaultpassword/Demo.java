@@ -1,7 +1,6 @@
 package vaultpassword;
 
-import java.util.List;
-import vaultpassword.model.AutofillSuggestion;
+import vaultpassword.crypto.AesGcmEncryptionStrategy;
 import vaultpassword.model.Credential;
 import vaultpassword.model.VaultSession;
 import vaultpassword.service.VaultService;
@@ -13,7 +12,6 @@ public final class Demo {
 
     public static void main(String[] args) {
         VaultService vault = VaultService.createDefault();
-
         VaultSession session = vault.unlock("alice", "master123");
 
         vault.saveCredential(session, new Credential(
@@ -24,27 +22,15 @@ public final class Demo {
                 "alice@example.com",
                 "github-password-123"));
 
-        vault.saveCredential(session, new Credential(
-                "cred-netflix",
-                "Netflix",
-                DomainMatcher.extractDomain("https://www.netflix.com/login"),
-                "https://www.netflix.com/login",
-                "alice@example.com",
-                "netflix-password-456"));
+        System.out.println("Saved with system strategy: " + vault.systemEncryptionStrategy());
+        System.out.println("GitHub password: " + vault.getCredential(session, "cred-github").password());
 
-        List<AutofillSuggestion> githubSuggestions =
-                vault.suggestForUrl(session, "https://github.com/login");
-        System.out.println("Autofill on github.com:");
-        for (AutofillSuggestion suggestion : githubSuggestions) {
-            System.out.println("  " + suggestion.title() + " / " + suggestion.loginUsername());
-        }
+        vault.selectSystemEncryptionStrategy(AesGcmEncryptionStrategy.VERSION);
+        int migratedCount = vault.migrateAllCredentialsToDefaultStrategy(session);
 
-        vault.rotateMasterPassword("alice", "master123", "master456");
-        VaultSession newSession = vault.unlock("alice", "master456");
-
-        List<AutofillSuggestion> afterRotation =
-                vault.suggestForUrl(newSession, "https://github.com/login");
-        System.out.println("After master password rotation:");
-        System.out.println("  " + afterRotation.get(0).title() + " / " + afterRotation.get(0).loginUsername());
+        System.out.println("System upgraded default strategy to: " + vault.systemEncryptionStrategy());
+        System.out.println("Migrated credentials: " + migratedCount);
+        System.out.println("GitHub password after algorithm migration: "
+                + vault.getCredential(session, "cred-github").password());
     }
 }
