@@ -20,42 +20,51 @@ final class VaultServiceImpl implements VaultService {
     private final CredentialRepository repository;
     private final VaultKeyDeriver vaultKeyDeriver;
     private final VaultEncryptionPolicy encryptionPolicy;
+    private final VaultSessionStore sessionStore;
 
     VaultServiceImpl(
             AuthService authService,
             CredentialRepository repository,
             VaultKeyDeriver vaultKeyDeriver,
-            VaultEncryptionPolicy encryptionPolicy) {
+            VaultEncryptionPolicy encryptionPolicy,
+            VaultSessionStore sessionStore) {
         this.authService = Objects.requireNonNull(authService, "authService cannot be null");
         this.repository = Objects.requireNonNull(repository, "repository cannot be null");
         this.vaultKeyDeriver = Objects.requireNonNull(vaultKeyDeriver, "vaultKeyDeriver cannot be null");
         this.encryptionPolicy = Objects.requireNonNull(encryptionPolicy, "encryptionPolicy cannot be null");
+        this.sessionStore = Objects.requireNonNull(sessionStore, "sessionStore cannot be null");
     }
 
     @Override
     public VaultSession unlock(String username, String masterPassword) {
         UserAuthRecord authRecord = authService.authenticate(username, masterPassword);
         String vaultEncryptionKey = vaultKeyDeriver.deriveKey(masterPassword, authRecord.vaultSalt());
-        return new VaultSession(username, vaultEncryptionKey);
+        return sessionStore.create(username, vaultEncryptionKey);
+    }
+
+    @Override
+    public void lock(VaultSession session) {
+        Objects.requireNonNull(session, "session cannot be null");
+        sessionStore.invalidate(session.sessionToken());
     }
 
     @Override
     public void saveCredential(VaultSession session, Credential credential) {
-        requireUnlocked(session);
+        String vaultKey = requireVaultKey(session);
         repository.save(encryptCredential(
                 credential,
-                session.vaultEncryptionKey(),
+                vaultKey,
                 encryptionPolicy.defaultVersion()));
     }
 
     @Override
     public List<AutofillSuggestion> suggestForUrl(VaultSession session, String currentSiteUrl) {
-        requireUnlocked(session);
+        String vaultKey = requireVaultKey(session);
         String domain = DomainMatcher.extractDomain(currentSiteUrl);
         List<AutofillSuggestion> suggestions = new ArrayList<>();
 
         for (StoredCredential storedCredential : repository.findByDomain(domain)) {
-            String password = decryptPassword(storedCredential, session.vaultEncryptionKey());
+            String password = decryptPassword(storedCredential, vaultKey);
             suggestions.add(new AutofillSuggestion(
                     storedCredential.id(),
                     storedCredential.title(),
@@ -67,10 +76,10 @@ final class VaultServiceImpl implements VaultService {
 
     @Override
     public Credential getCredential(VaultSession session, String id) {
-        requireUnlocked(session);
+        String vaultKey = requireVaultKey(session);
         StoredCredential storedCredential = repository.findById(id)
                 .orElseThrow(() -> new IllegalArgumentException("Credential not found: " + id));
-        return toCredential(storedCredential, session.vaultEncryptionKey());
+        return toCredential(storedCredential, vaultKey);
     }
 
     @Override
@@ -95,6 +104,7 @@ final class VaultServiceImpl implements VaultService {
         }
 
         authService.updatePasswordHash(username, newPassword);
+        sessionStore.invalidateAllForUser(username);
     }
 
     @Override
@@ -109,7 +119,7 @@ final class VaultServiceImpl implements VaultService {
 
     @Override
     public int migrateAllCredentialsToDefaultStrategy(VaultSession session) {
-        requireUnlocked(session);
+        String vaultKey = requireVaultKey(session);
         int migratedCount = 0;
         String targetVersion = encryptionPolicy.defaultVersion();
 
@@ -118,10 +128,10 @@ final class VaultServiceImpl implements VaultService {
                 continue;
             }
 
-            String plaintextPassword = decryptPassword(storedCredential, session.vaultEncryptionKey());
+            String plaintextPassword = decryptPassword(storedCredential, vaultKey);
             repository.save(encryptCredential(
                     toCredentialWithPlaintext(storedCredential, plaintextPassword),
-                    session.vaultEncryptionKey(),
+                    vaultKey,
                     targetVersion));
             migratedCount++;
         }
@@ -161,10 +171,8 @@ final class VaultServiceImpl implements VaultService {
                 plaintextPassword);
     }
 
-    private void requireUnlocked(VaultSession session) {
+    private String requireVaultKey(VaultSession session) {
         Objects.requireNonNull(session, "session cannot be null");
-        if (session.vaultEncryptionKey() == null || session.vaultEncryptionKey().isBlank()) {
-            throw new IllegalStateException("Vault is locked. Call unlock() first.");
-        }
+        return sessionStore.requireVaultKey(session.sessionToken());
     }
 }

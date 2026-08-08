@@ -33,13 +33,16 @@ public interface VaultService {
                 authService,
                 credentialRepository,
                 vaultKeyDeriver,
-                encryptionPolicy);
+                encryptionPolicy,
+                new InMemoryVaultSessionStore());
 
         authService.register("alice", "master123");
         return vaultService;
     }
 
     VaultSession unlock(String username, String masterPassword);
+
+    void lock(VaultSession session);
 
     void saveCredential(VaultSession session, Credential credential);
 

@@ -18,6 +18,7 @@ public final class VaultPasswordManagerTest {
         autofillMatchesByDomain();
         masterPasswordRotationReencryptsPasswordsOnly();
         encryptionStrategyMigrationPreservesPasswords();
+        lockedSessionCannotAccessVault();
         System.out.println("All vault password manager tests passed.");
     }
 
@@ -116,6 +117,21 @@ public final class VaultPasswordManagerTest {
         Credential credential = vault.getCredential(session, "netflix");
         if (!"netflix-pass".equals(credential.password())) {
             throw new AssertionError("Expected site password to remain unchanged after algorithm migration");
+        }
+    }
+
+    private static void lockedSessionCannotAccessVault() {
+        VaultService vault = VaultService.createDefault();
+        VaultSession session = vault.unlock("alice", "master123");
+        vault.lock(session);
+
+        try {
+            vault.getCredential(session, "missing");
+            throw new AssertionError("Expected locked session to reject vault access");
+        } catch (IllegalStateException exception) {
+            if (!exception.getMessage().contains("Vault is locked")) {
+                throw new AssertionError("Unexpected error: " + exception.getMessage());
+            }
         }
     }
 }

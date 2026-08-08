@@ -94,10 +94,11 @@ Customer                    Browser Extension            VaultService
    │                              │                            │ 1. load UserAuthRecord
    │                              │                            │ 2. verify hash(pw) == passwordHash
    │                              │                            │ 3. vaultKey = PBKDF2(pw, vaultSalt)
-   │                              │                            │ 4. return VaultSession(vaultKey in RAM)
+   │                              │                            │ 4. store vaultKey in VaultSessionStore (server memory)
+   │                              │                            │ 5. return VaultSession(sessionToken, username)  ← no key exposed
    │                              │ ◄───────────────────────── │
-   │  Vault unlocked              │  vaultKey stays in         │
-   │ ◄─────────────────────────── │  extension memory only     │
+   │  Vault unlocked              │  client holds opaque token │
+   │ ◄─────────────────────────── │  only                      │
 ```
 
 **Customer sees:** vault opens.  
@@ -267,11 +268,10 @@ Site passwords still: github-pass, netflix-pass   ← customer unchanged
 Customer closes browser or clicks Lock
    │
    ▼
-Extension clears VaultSession from memory (vaultEncryptionKey wiped)
+Extension clears session via lock(session)
    │
    ▼
-Autofill stops working until next unlock()
-DB still holds encrypted_password — useless without master password + PBKDF2
+VaultSessionStore removes sessionToken → vaultKey mapping from memory
 ```
 
 ---
@@ -281,8 +281,11 @@ DB still holds encrypted_password — useless without master password + PBKDF2
 ```java
 VaultService vault = VaultService.createDefault();
 
-// Journey 2: login
+// Journey 2: login — client receives opaque session token, not the vault key
 VaultSession session = vault.unlock("alice", "master123");
+
+// Journey 6: lock — key wiped from server-side session store
+vault.lock(session);
 
 // Journey 3: save site login
 vault.saveCredential(session, new Credential(
@@ -308,6 +311,7 @@ vault.migrateAllCredentialsToDefaultStrategy(session);
 ```text
 VaultService (Facade)
     ├── AuthService                 → username/password verification only
+    ├── VaultSessionStore           → sessionToken → vaultKey (server memory, never sent to client)
     ├── VaultKeyDeriver             → PBKDF2 → vaultEncryptionKey
     ├── VaultEncryptionPolicy       → system picks default strategy
     ├── EncryptionStrategyRegistry  → version → EncryptionStrategy impl
@@ -370,8 +374,10 @@ vault-password-manager
     │   ├── CredentialRepository.java
     │   └── InMemoryCredentialRepository.java
     ├── service
+    │   ├── InMemoryVaultSessionStore.java
     │   ├── VaultService.java
-    │   └── VaultServiceImpl.java
+    │   ├── VaultServiceImpl.java
+    │   └── VaultSessionStore.java
     └── util
         └── DomainMatcher.java
 ```
