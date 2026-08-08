@@ -1,7 +1,11 @@
 package vaultpassword;
 
-import vaultpassword.model.Secret;
+import java.util.List;
+import vaultpassword.model.AutofillSuggestion;
+import vaultpassword.model.Credential;
+import vaultpassword.model.VaultSession;
 import vaultpassword.service.VaultService;
+import vaultpassword.util.DomainMatcher;
 
 public final class Demo {
     private Demo() {
@@ -10,19 +14,37 @@ public final class Demo {
     public static void main(String[] args) {
         VaultService vault = VaultService.createDefault();
 
-        vault.unlock("master123");
-        vault.addSecret("github", "GitHub", "ghp_demo_token");
-        vault.addSecret("db", "Production DB", "db-password-42");
+        VaultSession session = vault.unlock("alice", "master123");
 
-        Secret github = vault.getSecret("github");
-        System.out.println("Before rotation: " + github.name() + " = " + github.value());
+        vault.saveCredential(session, new Credential(
+                "cred-github",
+                "GitHub",
+                DomainMatcher.extractDomain("https://github.com/login"),
+                "https://github.com/login",
+                "alice@example.com",
+                "github-password-123"));
 
-        vault.rotateMasterPassword("master123", "master456");
-        System.out.println("Master password rotated. Customer secrets stay the same.");
+        vault.saveCredential(session, new Credential(
+                "cred-netflix",
+                "Netflix",
+                DomainMatcher.extractDomain("https://www.netflix.com/login"),
+                "https://www.netflix.com/login",
+                "alice@example.com",
+                "netflix-password-456"));
 
-        Secret githubAfterRotation = vault.getSecret("github");
-        Secret databaseAfterRotation = vault.getSecret("db");
-        System.out.println("After rotation: " + githubAfterRotation.name() + " = " + githubAfterRotation.value());
-        System.out.println("After rotation: " + databaseAfterRotation.name() + " = " + databaseAfterRotation.value());
+        List<AutofillSuggestion> githubSuggestions =
+                vault.suggestForUrl(session, "https://github.com/login");
+        System.out.println("Autofill on github.com:");
+        for (AutofillSuggestion suggestion : githubSuggestions) {
+            System.out.println("  " + suggestion.title() + " / " + suggestion.loginUsername());
+        }
+
+        vault.rotateMasterPassword("alice", "master123", "master456");
+        VaultSession newSession = vault.unlock("alice", "master456");
+
+        List<AutofillSuggestion> afterRotation =
+                vault.suggestForUrl(newSession, "https://github.com/login");
+        System.out.println("After master password rotation:");
+        System.out.println("  " + afterRotation.get(0).title() + " / " + afterRotation.get(0).loginUsername());
     }
 }

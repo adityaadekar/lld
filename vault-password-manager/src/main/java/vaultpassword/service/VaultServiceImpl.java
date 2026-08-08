@@ -1,78 +1,123 @@
 package vaultpassword.service;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
+import vaultpassword.auth.AuthService;
+import vaultpassword.auth.UserAuthRecord;
 import vaultpassword.crypto.EncryptionStrategy;
-import vaultpassword.model.Secret;
-import vaultpassword.model.StoredSecret;
-import vaultpassword.repository.SecretRepository;
+import vaultpassword.crypto.VaultKeyDeriver;
+import vaultpassword.model.AutofillSuggestion;
+import vaultpassword.model.Credential;
+import vaultpassword.model.StoredCredential;
+import vaultpassword.model.VaultSession;
+import vaultpassword.repository.CredentialRepository;
+import vaultpassword.util.DomainMatcher;
 
 final class VaultServiceImpl implements VaultService {
-    private String currentMasterPassword;
-    private final SecretRepository repository;
+    private final AuthService authService;
+    private final CredentialRepository repository;
+    private final VaultKeyDeriver vaultKeyDeriver;
     private final EncryptionStrategy encryptionStrategy;
-    private String encryptionKey;
 
     VaultServiceImpl(
-            String expectedMasterPassword,
-            SecretRepository repository,
+            AuthService authService,
+            CredentialRepository repository,
+            VaultKeyDeriver vaultKeyDeriver,
             EncryptionStrategy encryptionStrategy) {
-        this.currentMasterPassword = Objects.requireNonNull(expectedMasterPassword, "expectedMasterPassword cannot be null");
+        this.authService = Objects.requireNonNull(authService, "authService cannot be null");
         this.repository = Objects.requireNonNull(repository, "repository cannot be null");
+        this.vaultKeyDeriver = Objects.requireNonNull(vaultKeyDeriver, "vaultKeyDeriver cannot be null");
         this.encryptionStrategy = Objects.requireNonNull(encryptionStrategy, "encryptionStrategy cannot be null");
     }
 
     @Override
-    public void unlock(String masterPassword) {
-        requireValidMasterPassword(masterPassword);
-        this.encryptionKey = masterPassword;
+    public VaultSession unlock(String username, String masterPassword) {
+        UserAuthRecord authRecord = authService.authenticate(username, masterPassword);
+        String vaultEncryptionKey = vaultKeyDeriver.deriveKey(masterPassword, authRecord.vaultSalt());
+        return new VaultSession(username, vaultEncryptionKey);
     }
 
     @Override
-    public void rotateMasterPassword(String oldPassword, String newPassword) {
+    public void saveCredential(VaultSession session, Credential credential) {
+        requireUnlocked(session);
+        String encryptedPassword = encryptionStrategy.encrypt(session.vaultEncryptionKey(), credential.password());
+        repository.save(new StoredCredential(
+                credential.id(),
+                credential.title(),
+                credential.domain(),
+                credential.siteUrl(),
+                credential.loginUsername(),
+                encryptedPassword));
+    }
+
+    @Override
+    public List<AutofillSuggestion> suggestForUrl(VaultSession session, String currentSiteUrl) {
+        requireUnlocked(session);
+        String domain = DomainMatcher.extractDomain(currentSiteUrl);
+        List<AutofillSuggestion> suggestions = new ArrayList<>();
+
+        for (StoredCredential storedCredential : repository.findByDomain(domain)) {
+            String password = encryptionStrategy.decrypt(
+                    session.vaultEncryptionKey(),
+                    storedCredential.encryptedPassword());
+            suggestions.add(new AutofillSuggestion(
+                    storedCredential.id(),
+                    storedCredential.title(),
+                    storedCredential.loginUsername(),
+                    password));
+        }
+        return suggestions;
+    }
+
+    @Override
+    public Credential getCredential(VaultSession session, String id) {
+        requireUnlocked(session);
+        StoredCredential storedCredential = repository.findById(id)
+                .orElseThrow(() -> new IllegalArgumentException("Credential not found: " + id));
+        String password = encryptionStrategy.decrypt(
+                session.vaultEncryptionKey(),
+                storedCredential.encryptedPassword());
+        return new Credential(
+                storedCredential.id(),
+                storedCredential.title(),
+                storedCredential.domain(),
+                storedCredential.siteUrl(),
+                storedCredential.loginUsername(),
+                password);
+    }
+
+    @Override
+    public void rotateMasterPassword(String username, String oldPassword, String newPassword) {
         Objects.requireNonNull(oldPassword, "oldPassword cannot be null");
         Objects.requireNonNull(newPassword, "newPassword cannot be null");
-        requireValidMasterPassword(oldPassword);
 
         if (oldPassword.equals(newPassword)) {
             throw new IllegalArgumentException("New master password must differ from the old password");
         }
 
-        for (StoredSecret storedSecret : repository.findAll()) {
-            String plaintext = encryptionStrategy.decrypt(oldPassword, storedSecret.encryptedValue());
-            String reencryptedValue = encryptionStrategy.encrypt(newPassword, plaintext);
-            repository.save(new StoredSecret(storedSecret.id(), storedSecret.name(), reencryptedValue));
+        UserAuthRecord authRecord = authService.authenticate(username, oldPassword);
+        String oldVaultKey = vaultKeyDeriver.deriveKey(oldPassword, authRecord.vaultSalt());
+        String newVaultKey = vaultKeyDeriver.deriveKey(newPassword, authRecord.vaultSalt());
+
+        for (StoredCredential storedCredential : repository.findAll()) {
+            String plaintextPassword = encryptionStrategy.decrypt(oldVaultKey, storedCredential.encryptedPassword());
+            String reencryptedPassword = encryptionStrategy.encrypt(newVaultKey, plaintextPassword);
+            repository.save(new StoredCredential(
+                    storedCredential.id(),
+                    storedCredential.title(),
+                    storedCredential.domain(),
+                    storedCredential.siteUrl(),
+                    storedCredential.loginUsername(),
+                    reencryptedPassword));
         }
 
-        currentMasterPassword = newPassword;
-        if (encryptionKey != null) {
-            encryptionKey = newPassword;
-        }
+        authService.updatePasswordHash(username, newPassword);
     }
 
-    @Override
-    public void addSecret(String id, String name, String value) {
-        requireUnlocked();
-        String encryptedValue = encryptionStrategy.encrypt(encryptionKey, value);
-        repository.save(new StoredSecret(id, name, encryptedValue));
-    }
-
-    @Override
-    public Secret getSecret(String id) {
-        requireUnlocked();
-        StoredSecret storedSecret = repository.findById(id)
-                .orElseThrow(() -> new IllegalArgumentException("Secret not found: " + id));
-        String value = encryptionStrategy.decrypt(encryptionKey, storedSecret.encryptedValue());
-        return new Secret(storedSecret.id(), storedSecret.name(), value);
-    }
-
-    private void requireValidMasterPassword(String masterPassword) {
-        if (!currentMasterPassword.equals(masterPassword)) {
-            throw new IllegalStateException("Invalid master password");
-        }
-    }
-
-    private void requireUnlocked() {
-        if (encryptionKey == null) {
+    private void requireUnlocked(VaultSession session) {
+        Objects.requireNonNull(session, "session cannot be null");
+        if (session.vaultEncryptionKey() == null || session.vaultEncryptionKey().isBlank()) {
             throw new IllegalStateException("Vault is locked. Call unlock() first.");
         }
     }

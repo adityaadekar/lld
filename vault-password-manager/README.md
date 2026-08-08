@@ -1,169 +1,278 @@
 # Vault Password Manager LLD (Interview Version)
 
-A simple password vault you can **design in ~30 minutes** and **discuss in a 1-hour interview**.
+A lightweight **Google Password Manager–style** vault: master **username + password** are used
+only for **authentication**. Site passwords are stored with **separate cryptography**. Plain
+metadata enables **autofill suggestions** on matching websites.
 
-## Problem Statement
+---
 
-Design a vault where a user can:
+## Two Keys, Two Jobs (Important)
 
-1. Unlock with a master password
-2. Store a secret (password / API key)
-3. Retrieve a secret later
-4. Rotate the master password without breaking stored secrets
+| Layer | Purpose | What is stored / used |
+|-------|---------|------------------------|
+| **Authentication** | Prove the customer is who they say they are | Username + **password hash** (SHA-256 demo; bcrypt/Argon2 in production). Master password never stored in plaintext. |
+| **Encryption** | Protect site passwords at rest | **Vault encryption key** derived via PBKDF2(master password, per-user salt). Only lives in memory after unlock. |
+| **Autofill index** | Match saved logins to the current website | Domain, site URL, title, login username stored **in plaintext** so the extension can search fast without decrypting every row. |
 
-Secrets must be **encrypted at rest**.
+Master password ≠ encryption key. Auth verifies login; KDF produces the key that encrypts site passwords.
 
-## What to Code in 20–30 Minutes
+```text
+Customer enters:  username + masterPassword
+                         │
+            ┌────────────┴────────────┐
+            ▼                         ▼
+     AUTH PATH                  CRYPTO PATH
+  hash(masterPassword)      PBKDF2(masterPassword, vaultSalt)
+  compare to stored hash      → vaultEncryptionKey (in RAM only)
+            │                         │
+            ▼                         ▼
+     Login allowed?            encrypt/decrypt site passwords
+```
 
-Focus on these 3 classes/interfaces first:
+---
 
-| Order | Class | Time | Why |
-|-------|-------|------|-----|
-| 1 | `SecretRepository` + `InMemorySecretRepository` | 5 min | Persistence abstraction |
-| 2 | `EncryptionStrategy` + `XorEncryptionStrategy` | 5 min | Swappable encryption |
-| 3 | `VaultService` + `VaultServiceImpl` | 15 min | Orchestrates unlock/store/get |
+## What Is Stored in the Database
 
-Everything else (`Secret`, `StoredSecret`, `Demo`) is small supporting code.
+```text
+users
+├── username            (plain)   alice
+├── password_hash       (plain)   SHA-256(authSalt + masterPassword)   ← auth only
+├── auth_salt           (plain)   random 16 bytes                      ← login verification
+└── vault_salt          (plain)   random 16 bytes                      ← input to PBKDF2
+
+credentials
+├── id                  (plain)   cred-github
+├── title               (plain)   GitHub                           ← shown in autofill UI
+├── domain              (plain)   github.com                       ← autofill lookup key
+├── site_url            (plain)   https://github.com/login
+├── login_username      (plain)   alice@example.com                ← fill username field
+└── encrypted_password  (cipher)  XOR/AES(vaultKey, "site-pass")   ← only secret field encrypted
+```
+
+Why some fields are plain: Google Password Manager and similar products index by **registrable
+domain** so the browser extension can instantly suggest `github.com` logins when you visit
+GitHub — without decrypting the entire vault on every keystroke.
+
+Trade-off (document in interview): metadata leakage vs UX. Mitigation: encrypt metadata in
+zero-knowledge designs; accept plain domain/username for lightweight vaults.
+
+---
+
+## Customer Journeys & Data Flow
+
+### Journey 1 — First-time signup
+
+```text
+Customer                    App / Extension              Backend / Vault
+   │                              │                            │
+   │  Create account              │                            │
+   │  username: alice             │                            │
+   │  masterPassword: ****        │                            │
+   │ ─────────────────────────► │                            │
+   │                              │  generate authSalt, vaultSalt
+   │                              │  passwordHash = hash(pw, authSalt)
+   │                              │ ─────────────────────────► │
+   │                              │                            │ save UserAuthRecord
+   │                              │ ◄───────────────────────── │
+   │  "Account created"           │                            │
+   │ ◄─────────────────────────── │                            │
+```
+
+**Data written:** `users` row only. No site credentials yet.
+
+---
+
+### Journey 2 — Login / unlock vault
+
+```text
+Customer                    Browser Extension            VaultService
+   │                              │                            │
+   │  username + masterPassword   │                            │
+   │ ─────────────────────────► │  unlock(username, pw)      │
+   │                              │ ─────────────────────────► │
+   │                              │                            │ 1. load UserAuthRecord
+   │                              │                            │ 2. verify hash(pw) == passwordHash
+   │                              │                            │ 3. vaultKey = PBKDF2(pw, vaultSalt)
+   │                              │                            │ 4. return VaultSession(vaultKey in RAM)
+   │                              │ ◄───────────────────────── │
+   │  Vault unlocked              │  vaultKey stays in         │
+   │ ◄─────────────────────────── │  extension memory only     │
+```
+
+**Customer sees:** vault opens.  
+**System does:** auth check, then derives encryption key. Master password is **not** kept as the encryption key.
+
+---
+
+### Journey 3 — Save a password (first visit to a site)
+
+```text
+Customer visits github.com and logs in
+   │
+   ▼
+Extension detects login form filled
+   │
+   ▼
+"Save password for github.com?"  →  Customer clicks Save
+   │
+   ▼
+saveCredential(
+  title: GitHub,
+  domain: github.com,
+  siteUrl: https://github.com/login,
+  loginUsername: alice@example.com,
+  password: github-password-123        ← site password (not master password)
+)
+   │
+   ▼
+encryptedPassword = encrypt(vaultKey, "github-password-123")
+   │
+   ▼
+DB row: domain + username plain, password field encrypted
+```
+
+**Customer sees:** "Password saved."  
+**Data flow:** only `encrypted_password` uses vault cryptography; domain/username stored for future autofill.
+
+---
+
+### Journey 4 — Autofill suggestion (return visit)
+
+```text
+Customer opens https://github.com/login
+   │
+   ▼
+Extension reads current URL → extractDomain() → "github.com"
+   │
+   ▼
+suggestForUrl(session, "https://github.com/login")
+   │
+   ▼
+repository.findByDomain("github.com")     ← fast index lookup, no full-table decrypt
+   │
+   ▼
+for each match: decrypt(encrypted_password, vaultKey)
+   │
+   ▼
+return AutofillSuggestion(title, loginUsername, password)
+   │
+   ▼
+Extension shows:  "GitHub — alice@example.com"  [Fill]
+   │
+   ▼
+Customer clicks Fill → username + site password injected into form
+```
+
+**Customer sees:** one-click autofill like Google Password Manager.  
+**Why it works:** `domain` column indexed in plaintext; decrypt only matching rows.
+
+---
+
+### Journey 5 — Change master password (key rotation)
+
+```text
+Customer: Settings → Change master password
+  oldPassword: master123
+  newPassword: master456
+   │
+   ▼
+rotateMasterPassword("alice", oldPassword, newPassword)
+   │
+   ├─ authenticate with oldPassword (auth path)
+   ├─ oldVaultKey = PBKDF2(oldPassword, vaultSalt)
+   ├─ newVaultKey = PBKDF2(newPassword, vaultSalt)
+   │
+   ├─ for each credential:
+   │     sitePass = decrypt(encrypted_password, oldVaultKey)
+   │     encrypted_password = encrypt(sitePass, newVaultKey)
+   │     (domain, username, title unchanged)
+   │
+   └─ update passwordHash for new master password
+   │
+   ▼
+Customer continues using GitHub/Netflix passwords unchanged
+Next login uses master456 only
+```
+
+**Customer sees:** same saved logins, new master password.  
+**System does:** re-encrypt only `encrypted_password` columns; autofill metadata untouched.
+
+---
+
+### Journey 6 — Lock / logout
+
+```text
+Customer closes browser or clicks Lock
+   │
+   ▼
+Extension clears VaultSession from memory (vaultEncryptionKey wiped)
+   │
+   ▼
+Autofill stops working until next unlock()
+DB still holds encrypted_password — useless without master password + PBKDF2
+```
+
+---
 
 ## Client API
 
 ```java
 VaultService vault = VaultService.createDefault();
 
-vault.unlock("master123");
-vault.addSecret("github", "GitHub", "ghp_demo_token");
+// Journey 2: login
+VaultSession session = vault.unlock("alice", "master123");
 
-Secret secret = vault.getSecret("github");
-System.out.println(secret.value());
+// Journey 3: save site login
+vault.saveCredential(session, new Credential(
+    "cred-github", "GitHub", "github.com",
+    "https://github.com/login", "alice@example.com", "github-password-123"));
 
-// Change master password — secrets stay the same for the customer
-vault.rotateMasterPassword("master123", "master456");
+// Journey 4: autofill on return visit
+List<AutofillSuggestion> suggestions =
+    vault.suggestForUrl(session, "https://github.com/login");
+
+// Journey 5: rotate master password
+vault.rotateMasterPassword("alice", "master123", "master456");
 ```
 
-## Master Password / Key Rotation
+---
 
-When a customer changes their master password, **stored secrets must not break**. The
-customer still sees the same GitHub token and DB password — only the **encryption key**
-changes underneath.
-
-### What the customer experiences
-
-| Step | Customer action | What they see |
-|------|-----------------|---------------|
-| 1 | Unlock with old password | Vault opens, secrets load normally |
-| 2 | Choose "Change master password" | Enters old + new password |
-| 3 | Continue using vault | Same secrets, no re-entry needed |
-| 4 | Next login | Uses **new** password only |
-
-No secret values change. No manual copy-paste of passwords.
-
-### What happens internally
+## Class Diagram
 
 ```text
-rotateMasterPassword(oldPassword, newPassword)
+VaultService (Facade)
+    ├── AuthService          → username/password verification only
+    ├── VaultKeyDeriver      → PBKDF2 → vaultEncryptionKey
+    ├── EncryptionStrategy   → encrypt/decrypt site passwords
+    └── CredentialRepository → store + findByDomain (autofill index)
 
-1. Validate oldPassword matches current master password
-2. For each StoredSecret in repository:
-     plaintext      = decrypt(stored.encryptedValue, oldPassword)
-     reencrypted    = encrypt(plaintext, newPassword)
-     repository.save(id, name, reencrypted)
-3. Update currentMasterPassword = newPassword
-4. If vault session is open, update in-memory encryptionKey = newPassword
+DomainMatcher              → extractDomain(), matches URLs to saved domain
+AutofillSuggestion         → what the extension shows in the dropdown
 ```
 
-```text
-Before rotation (master = "master123")
-  github  → encrypt("ghp_token", "master123") → "xK9..."
-  db      → encrypt("db-pass",   "master123") → "mQ2..."
+---
 
-After rotateMasterPassword("master123", "master456")
-  github  → encrypt("ghp_token", "master456") → "pL7..."   ← new ciphertext
-  db      → encrypt("db-pass",   "master456") → "nR4..."   ← new ciphertext
+## Design Patterns
 
-Customer still reads: ghp_token, db-pass  (unchanged plaintext)
-```
+| Pattern | Where | Interview line |
+|---------|-------|----------------|
+| **Strategy** | `EncryptionStrategy`, `VaultKeyDeriver` | Swap XOR → AES, PBKDF2 → Argon2 without changing service |
+| **Repository** | `CredentialRepository` | In-memory today, Postgres tomorrow |
+| **Facade** | `VaultService` | Extension calls one API: unlock, save, suggest |
 
-### Why this is safe for the customer
-
-- **Atomic from their view:** rotation runs while vault is unlocked; session stays open.
-- **Old password stops working** after rotation — only the new password can unlock.
-- **All secrets re-encrypted in one pass** — no secret left behind on the old key.
-- **Production extras** (not in demo): DB transaction, rollback on failure, audit log.
-
-### Interview one-liner
-
-*"We decrypt every secret with the old key and re-encrypt with the new key in one
-operation. The customer keeps the same passwords inside the vault; only the master
-encryption key rotates."*
-
-## Class Diagram (Keep It This Small)
-
-```text
-VaultService
-    └── uses → SecretRepository (interface)
-    └── uses → EncryptionStrategy (interface)
-
-InMemorySecretRepository implements SecretRepository
-XorEncryptionStrategy implements EncryptionStrategy
-```
-
-## Design Patterns (Only 2–3 — Easy to Explain)
-
-### 1. Strategy — Encryption
-
-`EncryptionStrategy` lets you swap algorithms without changing `VaultService`.
-
-- Demo: `XorEncryptionStrategy` (simple, fast to write on a whiteboard)
-- Production follow-up: `AesEncryptionStrategy`
-
-**Interview line:** *"Encryption can change, so I extracted it behind an interface."*
-
-### 2. Repository — Storage
-
-`SecretRepository` hides where secrets live.
-
-- Demo: `InMemorySecretRepository`
-- Production follow-up: `DatabaseSecretRepository`
-
-**Interview line:** *"Today it's a HashMap; tomorrow it's Postgres — service code stays the same."*
-
-### 3. Facade — VaultService
-
-`VaultService` is the single entry point. Client code never touches encryption or storage directly.
-
-**Interview line:** *"The client just unlocks and reads/writes secrets."*
+---
 
 ## SOLID (Quick Talking Points)
 
-| Principle | How this design shows it |
-|-----------|--------------------------|
-| **S** — Single Responsibility | Repository stores, Strategy encrypts, Service orchestrates |
-| **O** — Open/Closed | Add new encryption/storage by implementing interfaces |
-| **L** — Liskov Substitution | Any `SecretRepository` impl works in `VaultService` |
-| **I** — Interface Segregation | Small interfaces: save/find and encrypt/decrypt only |
-| **D** — Dependency Inversion | `VaultService` depends on interfaces, not concrete classes |
+| Principle | Example in this design |
+|-----------|------------------------|
+| **S** | `AuthService` only verifies login; `VaultKeyDeriver` only derives keys |
+| **O** | New encryption algorithm = new `EncryptionStrategy` impl |
+| **L** | Any `CredentialRepository` works in `VaultServiceImpl` |
+| **I** | `AuthService` and `CredentialRepository` are separate interfaces |
+| **D** | `VaultServiceImpl` depends on interfaces, not concrete classes |
 
-## Main Flow
-
-```text
-unlock(masterPassword)
-  → validate password
-  → set encryption key in memory
-
-addSecret(id, name, value)
-  → encrypt(value)
-  → repository.save(StoredSecret)
-
-getSecret(id)
-  → repository.findById(id)
-  → decrypt(encryptedValue)
-  → return Secret
-
-rotateMasterPassword(oldPassword, newPassword)
-  → validate oldPassword
-  → for each secret: decrypt with old, re-encrypt with new, save
-  → update master password (and active session key if unlocked)
-```
+---
 
 ## File Structure
 
@@ -171,53 +280,56 @@ rotateMasterPassword(oldPassword, newPassword)
 vault-password-manager
 └── src/main/java/vaultpassword
     ├── Demo.java
+    ├── auth
+    │   ├── AuthService.java
+    │   ├── DefaultAuthService.java
+    │   ├── InMemoryUserAuthRepository.java
+    │   ├── UserAuthRecord.java
+    │   └── UserAuthRepository.java
     ├── crypto
     │   ├── EncryptionStrategy.java
+    │   ├── Pbkdf2VaultKeyDeriver.java
+    │   ├── VaultKeyDeriver.java
     │   └── XorEncryptionStrategy.java
     ├── model
-    │   ├── Secret.java
-    │   └── StoredSecret.java
+    │   ├── AutofillSuggestion.java
+    │   ├── Credential.java
+    │   ├── StoredCredential.java
+    │   └── VaultSession.java
     ├── repository
-    │   ├── InMemorySecretRepository.java
-    │   └── SecretRepository.java
-    └── service
-        ├── VaultService.java
-        └── VaultServiceImpl.java
+    │   ├── CredentialRepository.java
+    │   └── InMemoryCredentialRepository.java
+    ├── service
+    │   ├── VaultService.java
+    │   └── VaultServiceImpl.java
+    └── util
+        └── DomainMatcher.java
 ```
+
+---
 
 ## Common Interview Follow-ups
 
-**Q: How do you handle a wrong master password?**  
-A: `unlock()` throws if password doesn't match. Vault stays locked.
+**Q: Why isn't the master password used directly to encrypt site passwords?**  
+A: Auth and crypto serve different purposes. If we only hashed the password for login, we'd still need a derived key for encryption. Separation lets us rotate master password, upgrade KDF, and audit login independently.
 
-**Q: What if someone reads memory / database directly?**  
-A: They only see encrypted values. Without the master password, decryption fails.
+**Q: Why is domain stored in plaintext?**  
+A: Autofill must match `github.com` in milliseconds. Decrypting every credential on each page load is too slow. Production systems either accept this trade-off or use encrypted search indexes.
 
-**Q: How would you add audit logs?**  
-A: Observer pattern — publish events from `VaultService` on store/get. (Extension, not required in 30 min.)
+**Q: What if the DB is stolen?**  
+A: Attacker gets encrypted site passwords + password hash. Without the master password they cannot derive `vaultKey`. Offline brute-force on hash is the threat — use bcrypt/Argon2 in production.
 
-**Q: How would you add role-based access?**  
-A: Decorator around `SecretRepository` that checks permissions before read/write.
+**Q: How is this like Google Password Manager?**  
+A: Unlock once → key in memory → save logins with site metadata → suggest by URL/domain → fill forms. Same journey; Google adds sync, hardware security modules, and breach alerts.
 
-**Q: How would you rotate an individual secret value?**  
-A: Add `updateSecret(id, newValue)` — load, re-encrypt with current master key, save.
-
-**Q: How does master password rotation work?**  
-A: See [Master Password / Key Rotation](#master-password--key-rotation) — re-encrypt all secrets from old key to new key; customer sees no change in stored passwords.
-
-**Q: Why XOR in the demo and not AES?**  
-A: XOR is enough to show the Strategy pattern in an interview. Mention AES-GCM for production.
+---
 
 ## Running the Demo
-
-From the repository root:
 
 ```bash
 javac -d /tmp/vault-password-manager-classes $(rg --files vault-password-manager/src/main/java -g '*.java')
 java -cp /tmp/vault-password-manager-classes vaultpassword.Demo
 ```
-
-Run tests:
 
 ```bash
 javac -d /tmp/vault-password-manager-classes $(rg --files vault-password-manager/src/main/java vault-password-manager/src/test/java -g '*.java')
